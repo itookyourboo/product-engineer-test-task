@@ -30,8 +30,8 @@ SAMPLE_FIRMS = (
 async def seed_sample_data() -> None:
     settings = Settings()
     engine = create_database_engine(settings)
-    statement = insert(firms).values(SAMPLE_FIRMS).on_conflict_do_nothing(
-        index_elements=[firms.c.uuid]
+    statement = (
+        insert(firms).values(SAMPLE_FIRMS).on_conflict_do_nothing(index_elements=[firms.c.uuid])
     )
 
     try:

@@ -14,7 +14,8 @@ from firm_payments.tables import firms, idempotency_records, payments
 
 @pytest_asyncio.fixture
 async def db_engine() -> AsyncIterator[AsyncEngine]:
-    engine = create_database_engine(Settings())
+    settings = Settings(_env_file=None)
+    engine = create_database_engine(settings)
     try:
         yield engine
     finally:
