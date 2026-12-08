@@ -6,9 +6,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg.errors import CheckViolation, DeadlockDetected, UndefinedTable
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text, update
+from sqlalchemy.engine import ExecutionContext
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from firm_payments.db import create_database_engine
 from firm_payments.errors import PaymentError
@@ -152,9 +153,17 @@ def watch_deadlock_retries(
         payer_uuid: UUID,
         payment_inputs: Sequence[PaymentInput],
         total_amount_cents: int,
+        idempotency_key: str | None,
+        request_hash: bytes | None,
     ) -> PaymentResult:
         try:
-            return await create_once(payer_uuid, payment_inputs, total_amount_cents)
+            return await create_once(
+                payer_uuid,
+                payment_inputs,
+                total_amount_cents,
+                idempotency_key,
+                request_hash,
+            )
         except _ConfirmedDeadlock:
             retries[0] += 1
             raise
@@ -497,6 +506,68 @@ async def test_ambiguous_commit_outcome_is_not_retried(
 
     assert error.value.code == "outcome_unknown"
     assert payment_attempts == 1
+
+
+@pytest.mark.parametrize("commit_reached_database", [False, True], ids=["rolled-back", "committed"])
+async def test_keyed_ambiguous_commit_retry_is_exactly_once(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+    commit_reached_database: bool,
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    service = BulkPaymentService(db_engine, batch_limit=1000)
+    payment_inputs = make_payment_inputs([("2.50", payee_uuid, "Ambiguous commit")])
+    idempotency_key = "ambiguous-commit-retry"
+    original_commit = AsyncTransaction.commit
+    original_rollback = AsyncTransaction.rollback
+    commit_attempts = 0
+
+    async def lose_commit_acknowledgment(transaction: AsyncTransaction) -> None:
+        nonlocal commit_attempts
+        commit_attempts += 1
+        if commit_reached_database:
+            await original_commit(transaction)
+        else:
+            await original_rollback(transaction)
+        raise DBAPIError(
+            "COMMIT",
+            {},
+            ConnectionError("connection closed at the commit boundary"),
+            connection_invalidated=True,
+        )
+
+    monkeypatch.setattr(AsyncTransaction, "commit", lose_commit_acknowledgment)
+    with pytest.raises(PaymentError) as error:
+        await service.create_payment(
+            payer_uuid,
+            payment_inputs,
+            idempotency_key=idempotency_key,
+        )
+
+    assert error.value.code == "outcome_unknown"
+    assert commit_attempts == 1
+    if commit_reached_database:
+        assert await read_balance(db_engine, payer_uuid) == 750
+        assert await read_balance(db_engine, payee_uuid) == 250
+        assert await read_payment_count(db_engine, payer_uuid) == 1
+    else:
+        assert await read_balance(db_engine, payer_uuid) == 1_000
+        assert await read_balance(db_engine, payee_uuid) == 0
+        assert await read_payment_count(db_engine, payer_uuid) == 0
+
+    monkeypatch.setattr(AsyncTransaction, "commit", original_commit)
+    result = await service.create_payment(
+        payer_uuid,
+        payment_inputs,
+        idempotency_key=idempotency_key,
+    )
+
+    assert result == PaymentResult(1, 250)
+    assert await read_balance(db_engine, payer_uuid) == 750
+    assert await read_balance(db_engine, payee_uuid) == 250
+    assert await read_payment_count(db_engine, payer_uuid) == 1
 
 
 async def test_connection_release_error_after_confirmed_commit_does_not_report_failure(
@@ -900,3 +971,313 @@ async def test_cancellation_after_balance_update_rolls_back_and_releases_connect
             )
             await connection.exec_driver_sql("DROP FUNCTION IF EXISTS test_delay_payment_insert()")
         await service_engine.dispose()
+
+
+async def test_successful_key_replay_skips_firm_locks_and_balance_check(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+) -> None:
+    payer_uuid = await firm_factory(500)
+    payee_uuid = await firm_factory(0)
+    replay_engine = make_test_engine(db_engine)
+    first_service = BulkPaymentService(db_engine, batch_limit=1000)
+    replay_service = BulkPaymentService(replay_engine, batch_limit=1000)
+    first_items = make_payment_inputs([("3.00", payee_uuid, "Replay")])
+    replay_items = make_payment_inputs([("0003.0", payee_uuid, "Replay")])
+
+    try:
+        first_result = await first_service.create_payment(
+            payer_uuid,
+            first_items,
+            idempotency_key="replay-without-locking",
+        )
+        async with db_engine.begin() as connection:
+            await connection.execute(
+                update(firms)
+                .where(firms.c.uuid == str(payer_uuid))
+                .values(balance_cents=0)
+            )
+
+        blocker = await db_engine.connect()
+        blocker_transaction = await blocker.begin()
+        await blocker.execute(
+            select(firms.c.id).where(firms.c.uuid == str(payer_uuid)).with_for_update()
+        )
+        try:
+            replay_result = await asyncio.wait_for(
+                replay_service.create_payment(
+                    payer_uuid,
+                    replay_items,
+                    idempotency_key="replay-without-locking",
+                ),
+                timeout=2,
+            )
+
+            assert replay_result == first_result == PaymentResult(1, 300)
+            assert await read_balance(db_engine, payer_uuid) == 0
+            assert await read_payment_count(db_engine, payer_uuid) == 1
+        finally:
+            if blocker_transaction.is_active:
+                await blocker_transaction.rollback()
+            await blocker.close()
+    finally:
+        await replay_engine.dispose()
+
+
+async def test_unkeyed_payment_keeps_three_business_statements(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    service = BulkPaymentService(db_engine, batch_limit=1000)
+    statement_types: list[str] = []
+
+    def record_statement(
+        _connection: object,
+        _cursor: object,
+        _statement: str,
+        _parameters: object,
+        context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if context.compiled is not None:
+            statement_type = type(context.compiled.statement).__name__
+            if statement_type in {"Select", "Update", "Insert"}:
+                statement_types.append(statement_type)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", record_statement)
+    try:
+        result = await service.create_payment(
+            payer_uuid,
+            make_payment_inputs([("1", payee_uuid, "No idempotency key")]),
+        )
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", record_statement)
+
+    assert result == PaymentResult(1, 100)
+    assert statement_types == ["Select", "Update", "Insert"]
+
+
+async def test_different_keys_and_payers_are_independent(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+) -> None:
+    payer_a_uuid = await firm_factory(1_000)
+    payer_b_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    service = BulkPaymentService(db_engine, batch_limit=1000)
+    items = make_payment_inputs([("1", payee_uuid, "Independent")])
+
+    await service.create_payment(payer_a_uuid, items, idempotency_key="shared")
+    await service.create_payment(payer_a_uuid, items, idempotency_key="different")
+    await service.create_payment(payer_b_uuid, items, idempotency_key="shared")
+
+    assert await read_balance(db_engine, payer_a_uuid) == 800
+    assert await read_balance(db_engine, payer_b_uuid) == 900
+    assert await read_balance(db_engine, payee_uuid) == 300
+    assert await read_payment_count(db_engine, payer_a_uuid) == 2
+    assert await read_payment_count(db_engine, payer_b_uuid) == 1
+
+
+async def test_committed_payment_is_replayed_after_lost_response(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    service = BulkPaymentService(db_engine, batch_limit=1000)
+    items = make_payment_inputs([("2.50", payee_uuid, "Lost response")])
+    create_payment = service.create_payment
+    first_call = True
+
+    async def lose_first_response(
+        payer: UUID,
+        payment_inputs: Sequence[PaymentInput],
+        idempotency_key: str | None = None,
+    ) -> PaymentResult:
+        nonlocal first_call
+        result = await create_payment(payer, payment_inputs, idempotency_key=idempotency_key)
+        if first_call:
+            first_call = False
+            raise TimeoutError("Simulated lost response after commit")
+        return result
+
+    monkeypatch.setattr(service, "create_payment", lose_first_response)
+
+    with pytest.raises(TimeoutError, match="lost response"):
+        await service.create_payment(
+            payer_uuid,
+            items,
+            idempotency_key="lost-response",
+        )
+    replay = await service.create_payment(
+        payer_uuid,
+        items,
+        idempotency_key="lost-response",
+    )
+
+    assert replay == PaymentResult(1, 250)
+    assert await read_balance(db_engine, payer_uuid) == 750
+    assert await read_balance(db_engine, payee_uuid) == 250
+    assert await read_payment_count(db_engine, payer_uuid) == 1
+
+
+async def test_same_key_requests_serialize_on_postgres_and_replay_once(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    engine_a = make_test_engine(db_engine)
+    engine_b = make_test_engine(db_engine)
+    service_a = BulkPaymentService(engine_a, batch_limit=1000)
+    service_b = BulkPaymentService(engine_b, batch_limit=1000)
+    items = make_payment_inputs([("1", payee_uuid, "Concurrent key")])
+    claim_ready = asyncio.Event()
+    release_claim = asyncio.Event()
+    owner_pid: list[int] = []
+    claim = service_a._claim_idempotency_key
+
+    async def pause_after_claim(
+        connection: AsyncConnection,
+        payer: UUID,
+        key: str,
+        request_hash: bytes,
+        result: PaymentResult,
+    ) -> PaymentResult | None:
+        replay = await claim(connection, payer, key, request_hash, result)
+        if replay is None:
+            pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+            assert pid is not None
+            owner_pid.append(int(pid))
+            claim_ready.set()
+            await release_claim.wait()
+        return replay
+
+    monkeypatch.setattr(service_a, "_claim_idempotency_key", pause_after_claim)
+    tasks: list[asyncio.Task[PaymentResult]] = []
+
+    try:
+        tasks.append(
+            asyncio.create_task(
+                service_a.create_payment(payer_uuid, items, idempotency_key="same-key")
+            )
+        )
+        await asyncio.wait_for(claim_ready.wait(), timeout=2)
+        tasks.append(
+            asyncio.create_task(
+                service_b.create_payment(payer_uuid, items, idempotency_key="same-key")
+            )
+        )
+        waiters = await wait_for_payment_lock_waiters(db_engine, 1)
+        assert len(waiters) == 1
+        waiter_pid, blockers = next(iter(waiters.items()))
+        assert blockers == owner_pid
+        assert waiter_pid not in owner_pid
+
+        release_claim.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=4,
+        )
+
+        assert results == [PaymentResult(1, 100), PaymentResult(1, 100)]
+        assert await read_balance(db_engine, payer_uuid) == 900
+        assert await read_balance(db_engine, payee_uuid) == 100
+        assert await read_payment_count(db_engine, payer_uuid) == 1
+    finally:
+        release_claim.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=4)
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+
+async def test_failed_key_owner_rolls_back_and_unblocks_waiting_request(
+    db_engine: AsyncEngine,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_uuid = await firm_factory(0)
+    engine_a = make_test_engine(db_engine)
+    engine_b = make_test_engine(db_engine)
+    service_a = BulkPaymentService(engine_a, batch_limit=1000)
+    service_b = BulkPaymentService(engine_b, batch_limit=1000)
+    first_items = make_payment_inputs([("1", payee_uuid, "First transaction")])
+    waiting_items = make_payment_inputs([("2", payee_uuid, "Waiting transaction")])
+    apply_payment = service_a._apply_payment
+    writes_ready = asyncio.Event()
+    release_failure = asyncio.Event()
+    owner_pid: list[int] = []
+
+    async def apply_then_fail(
+        connection: AsyncConnection,
+        payer: UUID,
+        payment_inputs: Sequence[PaymentInput],
+        total_amount_cents: int,
+    ) -> PaymentResult:
+        await apply_payment(connection, payer, payment_inputs, total_amount_cents)
+        pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+        assert pid is not None
+        owner_pid.append(int(pid))
+        writes_ready.set()
+        await release_failure.wait()
+        raise PaymentError(422, "forced_failure", "Force transaction rollback after writes.")
+
+    monkeypatch.setattr(service_a, "_apply_payment", apply_then_fail)
+    tasks: list[asyncio.Task[PaymentResult]] = []
+
+    try:
+        tasks.append(
+            asyncio.create_task(
+                service_a.create_payment(
+                    payer_uuid,
+                    first_items,
+                    idempotency_key="reuse-after-failure",
+                )
+            )
+        )
+        await asyncio.wait_for(writes_ready.wait(), timeout=2)
+        tasks.append(
+            asyncio.create_task(
+                service_b.create_payment(
+                    payer_uuid,
+                    waiting_items,
+                    idempotency_key="reuse-after-failure",
+                )
+            )
+        )
+        waiters = await wait_for_payment_lock_waiters(db_engine, 1)
+        assert len(waiters) == 1
+        waiter_pid, blockers = next(iter(waiters.items()))
+        assert blockers == owner_pid
+        assert waiter_pid not in owner_pid
+
+        release_failure.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=4,
+        )
+
+        assert isinstance(results[0], PaymentError)
+        assert results[0].code == "forced_failure"
+        assert results[1] == PaymentResult(1, 200)
+        assert await read_balance(db_engine, payer_uuid) == 800
+        assert await read_balance(db_engine, payee_uuid) == 200
+        assert await read_payment_count(db_engine, payer_uuid) == 1
+    finally:
+        release_failure.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=4)
+        await engine_a.dispose()
+        await engine_b.dispose()

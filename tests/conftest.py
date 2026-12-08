@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from firm_payments.db import create_database_engine
 from firm_payments.settings import Settings
-from firm_payments.tables import firms, payments
+from firm_payments.tables import firms, idempotency_records, payments
 
 
 @pytest_asyncio.fixture
@@ -54,6 +54,13 @@ async def firm_factory(
                 ).scalars()
             )
             if firm_ids:
+                await connection.execute(
+                    delete(idempotency_records).where(
+                        idempotency_records.c.payer_firm_uuid.in_(
+                            [str(item) for item in created_uuids]
+                        )
+                    )
+                )
                 await connection.execute(
                     delete(payments).where(
                         or_(

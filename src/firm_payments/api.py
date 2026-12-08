@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
@@ -104,6 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status_code=status.HTTP_201_CREATED,
         response_model=BulkPaymentResponse,
         responses={
+            409: {"model": ErrorResponse},
             422: {"model": ErrorResponse},
             500: {"model": ErrorResponse},
             503: {"model": ErrorResponse},
@@ -112,6 +113,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create_bulk_payment(
         payload: BulkPaymentRequest,
         request: Request,
+        idempotency_key: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                max_length=255,
+                description="Optional retry key scoped to the payer firm UUID.",
+            ),
+        ] = None,
     ) -> BulkPaymentResponse:
         payment_inputs = [
             PaymentInput(
@@ -124,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result = await request.app.state.payment_service.create_payment(
             payload.payer_firm_uuid,
             payment_inputs,
+            idempotency_key=idempotency_key,
         )
         total_amount = f"{result.total_amount_cents // 100}.{result.total_amount_cents % 100:02d}"
         return BulkPaymentResponse(

@@ -68,6 +68,70 @@ async def test_sample_request_returns_created_response(
     assert response.json() == {"payment_count": 3, "total_amount": "13251.25"}
 
 
+@pytest.mark.parametrize("changed_field", ["amount", "payee", "description", "order"])
+async def test_idempotency_key_replays_normalized_payload_and_rejects_changes(
+    api_client: AsyncClient,
+    firm_factory: Callable[[int], Awaitable[UUID]],
+    changed_field: str,
+) -> None:
+    payer_uuid = await firm_factory(1_000)
+    payee_a_uuid = await firm_factory(0)
+    payee_b_uuid = await firm_factory(0)
+    headers = {"Idempotency-Key": "invoice-2026-001"}
+    original_payments = [
+        {"amount": "1.00", "payee_firm_uuid": str(payee_a_uuid), "description": "A"},
+        {"amount": "2.00", "payee_firm_uuid": str(payee_b_uuid), "description": "B"},
+    ]
+    normalized_replay_payments = [
+        {
+            "amount": "0001.0",
+            "payee_firm_uuid": str(payee_a_uuid).upper(),
+            "description": "A",
+        },
+        original_payments[1],
+    ]
+    changed_payments = [dict(payment) for payment in original_payments]
+    if changed_field == "amount":
+        changed_payments[0]["amount"] = "1.01"
+    elif changed_field == "payee":
+        changed_payments[0]["payee_firm_uuid"] = str(payee_b_uuid)
+    elif changed_field == "description":
+        changed_payments[0]["description"] = "Changed description"
+    else:
+        changed_payments.reverse()
+
+    first_response = await api_client.post(
+        "/v1/bulk-payments",
+        headers=headers,
+        json={
+            "payer_firm_uuid": str(payer_uuid),
+            "payments": original_payments,
+        },
+    )
+    replay_response = await api_client.post(
+        "/v1/bulk-payments",
+        headers=headers,
+        json={
+            "payer_firm_uuid": str(payer_uuid).upper(),
+            "payments": normalized_replay_payments,
+        },
+    )
+    mismatch_response = await api_client.post(
+        "/v1/bulk-payments",
+        headers=headers,
+        json={
+            "payer_firm_uuid": str(payer_uuid),
+            "payments": changed_payments,
+        },
+    )
+
+    assert first_response.status_code == 201
+    assert replay_response.status_code == 201
+    assert replay_response.json() == first_response.json()
+    assert mismatch_response.status_code == 409
+    assert mismatch_response.json()["detail"]["code"] == "idempotency_key_reused"
+
+
 @pytest.mark.parametrize("unknown_role", ["payer", "payee"])
 async def test_unknown_firm_returns_422_with_firm_not_found(
     api_client: AsyncClient,
@@ -104,7 +168,7 @@ def test_openapi_documents_endpoint_responses_and_amount_limits() -> None:
     assert operation["responses"]["201"]["content"]["application/json"]["schema"]["$ref"] == (
         "#/components/schemas/BulkPaymentResponse"
     )
-    for status_code in ("422", "500", "503"):
+    for status_code in ("409", "422", "500", "503"):
         response_schema = operation["responses"][status_code]["content"]["application/json"][
             "schema"
         ]
@@ -114,6 +178,18 @@ def test_openapi_documents_endpoint_responses_and_amount_limits() -> None:
     assert amount_schema["maxLength"] == 20
     assert "leading zeroes" in amount_schema["description"].lower()
     assert "9,223,372,036,854,775,807 cents" in amount_schema["description"]
+
+    key_parameter = next(
+        parameter
+        for parameter in operation["parameters"]
+        if parameter["in"] == "header" and parameter["name"] == "Idempotency-Key"
+    )
+    assert key_parameter["required"] is False
+    key_schema = key_parameter["schema"]
+    string_schema = next(
+        variant for variant in key_schema["anyOf"] if variant.get("type") == "string"
+    )
+    assert string_schema["maxLength"] == 255
 
 
 @pytest.mark.parametrize("amount", [1, "0", "1.001", "1e2"])

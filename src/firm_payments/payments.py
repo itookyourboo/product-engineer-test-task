@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -8,6 +10,7 @@ from typing import Final
 from uuid import UUID
 
 from sqlalchemy import BigInteger, column, insert, select, update, values
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
@@ -15,7 +18,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from firm_payments.errors import PaymentError
-from firm_payments.tables import firms, payments
+from firm_payments.tables import firms, idempotency_records, payments
 
 MAX_BIGINT: Final = 2**63 - 1
 _AMOUNT_PATTERN: Final = re.compile(r"[0-9]+(?:\.[0-9]{1,2})?")
@@ -60,8 +63,19 @@ class BulkPaymentService:
         self,
         payer_firm_uuid: UUID,
         payment_inputs: Sequence[PaymentInput],
+        *,
+        idempotency_key: str | None = None,
     ) -> PaymentResult:
         total_amount_cents = self._validate_request(payer_firm_uuid, payment_inputs)
+        request_hash: bytes | None = None
+        if idempotency_key is not None:
+            if not idempotency_key.strip() or len(idempotency_key) > 255:
+                raise PaymentError(
+                    422,
+                    "invalid_idempotency_key",
+                    "Idempotency-Key must be nonblank and no longer than 255 characters.",
+                )
+            request_hash = _payment_request_hash(payer_firm_uuid, payment_inputs)
 
         for attempt in range(2):
             try:
@@ -69,6 +83,8 @@ class BulkPaymentService:
                     payer_firm_uuid,
                     payment_inputs,
                     total_amount_cents,
+                    idempotency_key,
+                    request_hash,
                 )
             except _ConfirmedDeadlock:
                 if attempt == 1:
@@ -121,6 +137,8 @@ class BulkPaymentService:
         payer_firm_uuid: UUID,
         payment_inputs: Sequence[PaymentInput],
         total_amount_cents: int,
+        idempotency_key: str | None,
+        request_hash: bytes | None,
     ) -> PaymentResult:
         result: PaymentResult | None = None
         # A connection-release error after a confirmed commit must not imply a failed payment.
@@ -129,6 +147,19 @@ class BulkPaymentService:
             async with self._engine.connect() as connection:
                 transaction = await connection.begin()
                 try:
+                    if idempotency_key is not None:
+                        assert request_hash is not None
+                        replay = await self._claim_idempotency_key(
+                            connection,
+                            payer_firm_uuid,
+                            idempotency_key,
+                            request_hash,
+                            PaymentResult(len(payment_inputs), total_amount_cents),
+                        )
+                        if replay is not None:
+                            await transaction.rollback()
+                            return replay
+
                     result = await self._apply_payment(
                         connection,
                         payer_firm_uuid,
@@ -244,9 +275,92 @@ class BulkPaymentService:
         await connection.execute(insert(payments).values(payment_rows))
         return PaymentResult(len(payment_inputs), total_amount_cents)
 
+    async def _claim_idempotency_key(
+        self,
+        connection: AsyncConnection,
+        payer_firm_uuid: UUID,
+        idempotency_key: str,
+        request_hash: bytes,
+        result: PaymentResult,
+    ) -> PaymentResult | None:
+        insert_statement = (
+            pg_insert(idempotency_records)
+            .values(
+                payer_firm_uuid=str(payer_firm_uuid),
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                payment_count=result.payment_count,
+                total_amount_cents=result.total_amount_cents,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    idempotency_records.c.payer_firm_uuid,
+                    idempotency_records.c.idempotency_key,
+                ]
+            )
+            .returning(idempotency_records.c.idempotency_key)
+        )
+        inserted_key = await connection.scalar(insert_statement)
+        if inserted_key is not None:
+            return None
+
+        existing = (
+            await connection.execute(
+                select(
+                    idempotency_records.c.request_hash,
+                    idempotency_records.c.payment_count,
+                    idempotency_records.c.total_amount_cents,
+                ).where(
+                    idempotency_records.c.payer_firm_uuid == str(payer_firm_uuid),
+                    idempotency_records.c.idempotency_key == idempotency_key,
+                )
+            )
+        ).mappings().one_or_none()
+        if existing is None:
+            raise PaymentError(
+                500,
+                "internal_error",
+                "The idempotency outcome could not be loaded.",
+            )
+        if bytes(existing["request_hash"]) != request_hash:
+            raise PaymentError(
+                409,
+                "idempotency_key_reused",
+                "Idempotency-Key was already used with a different request.",
+            )
+
+        return PaymentResult(
+            int(existing["payment_count"]),
+            int(existing["total_amount_cents"]),
+        )
+
 
 def _is_confirmed_deadlock(error: DBAPIError) -> bool:
     return getattr(error.orig, "sqlstate", None) == "40P01"
+
+
+def _payment_request_hash(
+    payer_firm_uuid: UUID,
+    payment_inputs: Sequence[PaymentInput],
+) -> bytes:
+    normalized_request = {
+        "payer_firm_uuid": str(payer_firm_uuid),
+        "payments": [
+            {
+                "amount_cents": payment.amount_cents,
+                "payee_firm_uuid": str(payment.payee_firm_uuid),
+                "description": payment.description,
+            }
+            for payment in payment_inputs
+        ],
+    }
+    canonical_json = json.dumps(
+        normalized_request,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_json).digest()
 
 
 def _database_error(error: DBAPIError, *, commit_phase: bool = False) -> PaymentError:
