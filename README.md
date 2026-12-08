@@ -51,7 +51,7 @@ Settings use the `FIRM_PAYMENTS_` prefix: `DATABASE_URL` and `BATCH_LIMIT`. Data
 
 ## Assignment notes
 
-OpenAI Codex was used for specification analysis, design discussion, implementation, and test authoring. The workspace does not expose a raw conversation-export file, so no reconstructed transcript is included.
+OpenAI Codex was used for specification analysis, design discussion, implementation, code review, and test authoring. Conversation transcripts are in [`conversations/`](conversations/): `implement.md` covers the requirements, design, and implementation; `simplify.md` records the simplification work; `review_main.md` and `review_idempotency.md` contain code reviews. Tool activity and internal reasoning were omitted, and machine-specific paths and identifiers were redacted.
 
 - Time spent: `3h to 6h` (`4h`).
 - Pride in the work: `Good enough`.
