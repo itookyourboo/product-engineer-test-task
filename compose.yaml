@@ -1,0 +1,55 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-firm_payments}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-firm_payments}
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  migrate:
+    build: .
+    environment:
+      FIRM_PAYMENTS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-firm_payments}
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: .
+    environment:
+      FIRM_PAYMENTS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-firm_payments}
+      FIRM_PAYMENTS_BATCH_LIMIT: ${FIRM_PAYMENTS_BATCH_LIMIT:-1000}
+      FIRM_PAYMENTS_POOL_SIZE: ${FIRM_PAYMENTS_POOL_SIZE:-5}
+      FIRM_PAYMENTS_MAX_OVERFLOW: ${FIRM_PAYMENTS_MAX_OVERFLOW:-10}
+      FIRM_PAYMENTS_POOL_TIMEOUT_SECONDS: ${FIRM_PAYMENTS_POOL_TIMEOUT_SECONDS:-5}
+      FIRM_PAYMENTS_LOCK_TIMEOUT_MS: ${FIRM_PAYMENTS_LOCK_TIMEOUT_MS:-2000}
+      FIRM_PAYMENTS_STATEMENT_TIMEOUT_MS: ${FIRM_PAYMENTS_STATEMENT_TIMEOUT_MS:-5000}
+    ports:
+      - "${API_PORT:-18080}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+volumes:
+  postgres_data:
